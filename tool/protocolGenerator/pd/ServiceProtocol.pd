@@ -889,6 +889,7 @@ protocol CPProtocol
 		int cafeIdx;
 		int ticketGbn;
 		int changeTicket;
+		int changeType;	#	0: ticket, 1: KP
 	}
 
 	struct CP_CAFE_QUEST_LIST{}
@@ -1868,6 +1869,7 @@ protocol PCProtocol
 		int cc;
 		int ticketGbn;
 		int ticketCount;
+		int changeType;	#	0: ticket, 1: KP
 	}
 
 	struct PC_CAFE_QUEST_LIST{
