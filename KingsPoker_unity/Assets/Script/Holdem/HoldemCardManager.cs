@@ -82,6 +82,68 @@ public class HoldemCardManager : CardManager
     [SerializeField]
     public string commCards { private set; get; } = "";
 
+    private long dealingHand;
+    private float nextOwnCardCheck;
+    private float nextOwnCardRequest;
+    private int ownCardRecoveryAttempts;
+    private bool requireOwnCardSnapshot;
+    private bool ownCardDisplayAllowed;
+
+    private void RequestOwnCardSnapshot()
+    {
+        if (ownCardRecoveryAttempts >= 2 || Time.realtimeSinceStartup < nextOwnCardRequest) return;
+        if (WebSocketManager.defaultCli == null || !WebSocketManager.defaultCli.isOpened) return;
+        ownCardRecoveryAttempts++;
+        nextOwnCardRequest = Time.realtimeSinceStartup + 2f;
+        InfoManager.Instance.GetHoldemStatus((int)roomNumber);
+    }
+
+    private void OnApplicationPause(bool paused)
+    {
+        if (paused) return;
+        // A resumed app may have missed a whole hand. Never restore from the old hand first.
+        requireOwnCardSnapshot = true;
+        ownCardRecoveryAttempts = 0;
+        nextOwnCardRequest = 0;
+    }
+
+    private void LateUpdate()
+    {
+        if (Time.realtimeSinceStartup < nextOwnCardCheck) return;
+        nextOwnCardCheck = Time.realtimeSinceStartup + 0.25f;
+        if (requireOwnCardSnapshot) { RequestOwnCardSnapshot(); return; }
+        var receivedOwnCards = InfoManager.Instance.GetRoom(roomNumber)?.VisibleOwnCards;
+        if (!ownCardDisplayAllowed || showdown || receivedOwnCards == null
+            || cardDrawer.HasActiveMoves) return;
+        var owner = playerManager.FindPlayerWithGid(MyStatus.gid);
+        if (!owner || !owner.gameObject.activeInHierarchy || owner.status != ROOM_USER_STATUS.ingame
+            || owner.isDie || !playerManager.IsPlayingGamer(MyStatus.gid))
+        { RequestOwnCardSnapshot(); return; }
+        var destination = owner.playerCard;
+        if (!destination || destination.cards.Count < receivedOwnCards.Length) { RequestOwnCardSnapshot(); return; }
+        for (var index = 0; index < receivedOwnCards.Length; index++)
+        {
+            var card = destination.cards[index];
+            if (!card || !card.transform.parent.gameObject.activeInHierarchy) { RequestOwnCardSnapshot(); return; }
+            if (!card.gameObject.activeInHierarchy || card.IsBack || card.GetCardData() != receivedOwnCards[index])
+                destination.SetCard(index, receivedOwnCards[index]);
+        }
+    }
+
+    private void AcceptOwnCardSnapshot(JObject reply)
+    {
+        var room = InfoManager.Instance.GetRoom(roomNumber);
+        var command = reply.ValueOrDefault("room_command", ROOM_COMMAND.none);
+        ownCardDisplayAllowed = room?.VisibleOwnCards != null && command <= ROOM_COMMAND.playing
+            && reply.ValueOrDefault("flow", POKER_FLOW.none) < POKER_FLOW.show_down;
+        var flow = reply.ValueOrDefault("flow", POKER_FLOW.none);
+        var owner = playerManager.FindPlayerWithGid(MyStatus.gid);
+        requireOwnCardSnapshot = room != null && room.VisibleOwnCards == null
+            && command == ROOM_COMMAND.playing && flow >= POKER_FLOW.draw_cards && flow < POKER_FLOW.show_down
+            && owner && owner.status == ROOM_USER_STATUS.ingame && !owner.isDie
+            && playerManager.IsPlayingGamer(MyStatus.gid);
+    }
+
     protected override void Awake()
     {
         base.Awake();
@@ -97,6 +159,15 @@ public class HoldemCardManager : CardManager
 
     protected override void ReceivePacket(Packet packet)
     {
+        if ((PCProtocol)packet.p == PCProtocol.PC_ROOM_COMMAND && RoomNumberCheck(packet.c, roomNumber))
+        {
+            var command = packet.c.ValueOrDefault("command", ROOM_COMMAND.none);
+            if (command == ROOM_COMMAND.start || command == ROOM_COMMAND.end)
+            {
+                ownCardDisplayAllowed = false;
+                ownCardRecoveryAttempts = 0;
+            }
+        }
         base.ReceivePacket(packet);
         int p = packet.p;
         JObject c = packet.c;
@@ -122,6 +193,11 @@ public class HoldemCardManager : CardManager
                     }
                     if (kind == 0)
                     {
+                        if (gid == MyStatus.gid && InfoManager.Instance.GetRoom(roomNumber)?.VisibleOwnCards != null)
+                        {
+                            requireOwnCardSnapshot = false;
+                            ownCardDisplayAllowed = !showdown;
+                        }
                         if (drawCardCo != null)
                         {
                             CancelDrawCards();
@@ -207,6 +283,7 @@ public class HoldemCardManager : CardManager
                 }
                 if (true)
                 {
+                    ownCardDisplayAllowed = false;
                     List<JObject>[] gameResults = JsonDataParser.Parse<List<JObject>[]>(
                         c["list"]["item"]
                     );
@@ -218,6 +295,20 @@ public class HoldemCardManager : CardManager
                 {
                     break;
                 }
+                var snapshotRoom = InfoManager.Instance.GetRoom(roomNumber);
+                if (snapshotRoom?.userList == null || !(c["players"] is JArray roster)
+                    || !snapshotRoom.hasCompleteCardSnapshot || snapshotRoom.gn != c.ValueOrDefault<long>("gn", 0))
+                {
+                    RequestOwnCardSnapshot();
+                    break;
+                }
+                AcceptOwnCardSnapshot(c);
+                // The live deal is already drawing this hand. A preflop refresh
+                // has no board cards to restore and should not interrupt it.
+                if (dealingHand == snapshotRoom.gn && cardDrawer.HasActiveMoves && ownCardDisplayAllowed
+                    && roster.Count > 0 && snapshotRoom.commcards != null
+                    && System.Array.TrueForAll(snapshotRoom.commcards, value => string.IsNullOrEmpty(value) || value == "**"))
+                    break;
                 StatusSet();
 
                 break;
@@ -286,6 +377,14 @@ public class HoldemCardManager : CardManager
     private void StatusSet()
     {
         var rs = InfoManager.Instance.GetRoom(roomNumber);
+        if (rs == null) return;
+        var roomCommand = (ROOM_COMMAND)rs.room_command;
+        if (roomCommand >= ROOM_COMMAND.start && roomCommand <= ROOM_COMMAND.calc_dividend
+            && (rs.userList == null || rs.playerList == null || rs.playerList.Count == 0 || rs.commcards == null))
+        {
+            RequestOwnCardSnapshot();
+            return;
+        }
         stage = POKER_FLOW.none;
 
         GameEnd();
@@ -302,7 +401,6 @@ public class HoldemCardManager : CardManager
                 stage = flow;
         }
         StopAllCoroutines();
-        var roomCommand = (ROOM_COMMAND)rs.room_command;
         if (roomCommand >= ROOM_COMMAND.start && roomCommand <= ROOM_COMMAND.calc_dividend) // 20
         {
             SetCommunityCard(rs.flow, rs.commcards, false); // 커뮤카드세팅
@@ -311,6 +409,7 @@ public class HoldemCardManager : CardManager
             showdown = (POKER_FLOW)rs.flow == POKER_FLOW.show_down;
 
             var players = rs.playerList;
+            bool missingSeat = false;
             JObject userData;
 
             bool showDownSkip =
@@ -323,15 +422,17 @@ public class HoldemCardManager : CardManager
                 Player player = playerManager.FindPlayerWithGid(userData["gid"].ToString());
                 if (!player)
                 {
-                    RoomReenter();
-                    Console.Log("플레이어가 없음");
+                    if (!missingSeat) RoomReenter();
+                    missingSeat = true;
                     showDownSkip = false;
-                    break;
+                    continue;
                 }
 
                 //                        Debug.Log(string.Format("card player gid : {0}  :  {1}",playerJson["gid"].ToString(), player));
                 var cards = userData.ValueOrDefault<string>("cards", "");
-                string[] cardStr = cards.SplitAndTrimAll(',');
+                string[] cardStr = player.gid == MyStatus.gid && !showdown
+                    ? rs.VisibleOwnCards ?? new[] { string.Empty }
+                    : cards.SplitAndTrimAll(',');
                 bool backCard = false;
                 bool validData = true;
                 for (int j = 0; j < cardStr.Length; j++)
@@ -656,6 +757,8 @@ public class HoldemCardManager : CardManager
 
     private void HoldemCommand(POKER_FLOW command)
     {
+        if (command == POKER_FLOW.show_down || command == POKER_FLOW.end_of_game || command == POKER_FLOW.goto_result)
+            ownCardDisplayAllowed = false;
         for (int i = 0; i <= (int)command; i++)
         {
             POKER_FLOW flow = (POKER_FLOW)i;
@@ -810,17 +913,23 @@ public class HoldemCardManager : CardManager
         var boss = playerManager.bossSeat;
         string[] cardArr = cards.Split(',');
         string[] otherPlayerCardArr = new string[cardArr.Length];
-        var firstIdx =
-            (
-                players.FindIndex(
-                    0,
-                    0,
-                    (p) =>
-                    {
-                        return p.seat == boss;
-                    }
-                ) + 1
-            ) % players.Count;
+        if (players.Count == 0)
+        {
+            RequestOwnCardSnapshot();
+            yield break;
+        }
+        var ownDraw = gid == MyStatus.gid;
+        var room = InfoManager.Instance.GetRoom(roomNumber);
+        if (ownDraw)
+        {
+            cardArr = room?.VisibleOwnCards;
+            if (cardArr == null) { RequestOwnCardSnapshot(); yield break; }
+            otherPlayerCardArr = new string[cardArr.Length];
+        }
+        var generation = ++drawGeneration;
+        var bindings = players.ConvertAll(p => p.gid);
+        if (!players.Exists(p => p.gid == gid)) RequestOwnCardSnapshot();
+        dealingHand = room?.gn ?? 0;
 
         for (int i = 0; i < otherPlayerCardArr.Length; i++)
         {
@@ -834,21 +943,30 @@ public class HoldemCardManager : CardManager
                 string cardData = players[j].CompareGid(gid) ? cardArr[i] : otherPlayerCardArr[i];
                 float delay = firstCardDrawIntaval * count;
 
-                DrawCard(players[j].playerCard.cards[i], cardData, delay);
+                if (!players[j].playerCard || i >= players[j].playerCard.cards.Count)
+                { RequestOwnCardSnapshot(); continue; }
+                var recipient = players[j];
+                var expectedGid = bindings[j];
+                DrawCard(recipient.playerCard.cards[i], cardData, delay,
+                    () => recipient && recipient.gid == expectedGid && !recipient.isDie
+                        && (!ownDraw || !recipient.CompareGid(gid) || room.VisibleOwnCards == cardArr));
                 count++;
             }
             count++;
         }
 
         yield return new WaitForSeconds(cardGetDelay);
+        while (generation == drawGeneration && cardDrawer.HasActiveMoves) yield return null;
+        if (generation != drawGeneration) yield break;
 
         for (int i = 0; i < players.Count; i++)
         {
+            if (!players[i] || players[i].gid != bindings[i]) continue;
             if (players[i].CompareGid(gid))
             {
                 player = players[i];
                 //holeCards = cards.Replace(',', ' ');
-                players[i].SetCard(cardArr);
+                if (!ownDraw || room.VisibleOwnCards == cardArr) players[i].SetCard(cardArr);
                 if (!showdown)
                 {
                     //(players[i] as HoldemPlayer).SetHandRank(holeCards);
@@ -1031,6 +1149,7 @@ public class HoldemCardManager : CardManager
 
     protected override void GameEnd()
     {
+        dealingHand = 0;
         base.GameEnd();
         openTime = 0;
         resultPanel.SetActive(false);

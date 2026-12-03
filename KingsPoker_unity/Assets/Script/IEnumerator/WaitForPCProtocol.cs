@@ -4,7 +4,7 @@ using UnityEngine;
 using Newtonsoft.Json.Linq;
 using System;
 
-public class WaitForPCProtocol : CustomYieldInstruction
+public class WaitForPCProtocol : CustomYieldInstruction, IDisposable
 {
     private bool complete = false;
     private bool registration = false;
@@ -44,6 +44,12 @@ public class WaitForPCProtocol : CustomYieldInstruction
     ~WaitForPCProtocol()
     {
         Unregistration();
+    }
+
+    public void Dispose()
+    {
+        Unregistration();
+        GC.SuppressFinalize(this);
     }
 
     private void Unregistration()

@@ -49,7 +49,7 @@ public class CustomUIOpener : MonoBehaviour
         return curScene;
     }
     
-    public void CloseUI()
+    public virtual void CloseUI()
     {
         root.Clear();
         root.gameObject.SetActive(false);

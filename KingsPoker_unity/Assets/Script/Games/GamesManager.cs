@@ -22,7 +22,6 @@ public class GamesManager : WebsocketListenBehaviour
     public static GamesManager instance { get; private set; }
     public List<GameObject> tabsList;
     public List<Game> gameList;
-    private Dictionary<long, string[]> cardsList = new Dictionary<long, string[]>();
     private Dictionary<long, bool> turnList = new Dictionary<long, bool>();
     public List<GameObject> turnNotice = new List<GameObject>();
     public List<GameObject> observerIcon = new List<GameObject>();
@@ -35,8 +34,9 @@ public class GamesManager : WebsocketListenBehaviour
     public Image tableHighlighter;
     private Coroutine tableHighlightCoroutine = null;
 
-    [SerializeField]
-    private float cardSetDelay = 2f;
+
+
+    [SerializeField] private float cardSetDelay = 2f;
 
     protected override void Awake()
     {
@@ -60,26 +60,16 @@ public class GamesManager : WebsocketListenBehaviour
 
         switch ((PCProtocol)p)
         {
-            case PCProtocol.PC_HOLDEM_DRAW_CARDS: // 203 PC_HOLDEM_DRAW_CARDS
-                {
-                    int kind = (int)c["kind"];
-                    string gid = (string)c["gid"];
-                    if (kind == 0 && gid == MyStatus.gid)
-                    {
-                        CardSet(c);
-                    }
-                }
+            case PCProtocol.PC_HOLDEM_DRAW_CARDS:
+                if (c.ValueOrDefault("kind", -1) == 0 && c.ValueOrDefault("gid", "") == MyStatus.gid)
+                    StartCoroutine(RefreshAfterDeal());
                 break;
             case PCProtocol.PC_ROOM_COMMAND:
-                {
-                    int command = (int)c["command"];
-                    int gtn = (int)c["gtn"];
-                    if ((ROOM_COMMAND)command == ROOM_COMMAND.end)
-                    {
-                        cardsList.Remove(gtn);
-                        SetTabs();
-                    }
-                }
+                var command = c.ValueOrDefault("command", ROOM_COMMAND.none);
+                if (command == ROOM_COMMAND.start || command == ROOM_COMMAND.end) SetTabs();
+                break;
+            case PCProtocol.PC_HOLDEM_USER_MONEY:
+                if (c.ValueOrDefault("bettype", POKER_BETTYPE.none) == POKER_BETTYPE.die) SetTabs();
                 break;
             case PCProtocol.PC_HOLDEM_COMMAND:
                 {
@@ -128,67 +118,13 @@ public class GamesManager : WebsocketListenBehaviour
                 }
                 break;
             case PCProtocol.PC_HOLDEM_STATUS:
-                {
-                    var room_command = (int)c["room_command"];
-                    if (
-                        room_command >= (int)ROOM_COMMAND.start
-                        && room_command <= (int)ROOM_COMMAND.calc_dividend
-                    )
-                    {
-                        try
-                        {
-                            int gtn = (int)c["gtn"];
-                            int idx = -1;
-                            for (int i = 0; i < tableList.Count; i++)
-                            {
-                                if (!tableList[i])
-                                {
-                                    Console.Log($"tablelist {i} is null");
-                                    continue;
-                                }
-
-                                var table = tableList[i].GetComponentInChildren<TableManager>();
-                                if (table)
-                                {
-                                    if (table.GetRoomNumber() == gtn)
-                                    {
-                                        idx = i;
-                                    }
-                                }
-                            }
-                            if (idx != -1)
-                            {
-                                JArray playersJson = c["players"] as JArray;
-                                for (int i = 0; i < playersJson.Count; i++) // 다른사람들 카드세팅
-                                {
-                                    JObject playerJson = playersJson[i] as JObject;
-                                    if (playerJson.ValueOrDefault("gid", "") == MyStatus.gid)
-                                    {
-                                        cardsList.Set(
-                                            gtn,
-                                            playerJson
-                                                .ValueOrDefault<string>("cards", "")
-                                                .SplitAndTrimAll(',')
-                                        );
-                                        SetTabs();
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        catch (Exception e)
-                        {
-                            Debug.LogError(e);
-                        }
-                    }
-                }
+                SetTabs();
                 break;
         }
     }
 
     public void RoomRemove(int gtn)
     {
-        cardsList.Remove(gtn);
         turnList.Remove(gtn);
         SetTabs();
     }
@@ -296,12 +232,7 @@ public class GamesManager : WebsocketListenBehaviour
         return !contains;
     }
 
-    private async void CardSet(JObject c)
-    {
-        await UniTask.WaitForSeconds(cardSetDelay);
-        cardsList.Set((int)c["gtn"], ((string)c["cards"]).Split(','));
-        SetTabs();
-    }
+
 
     private IEnumerator TableButtonHighlight(int idx)
     {
@@ -348,7 +279,6 @@ public class GamesManager : WebsocketListenBehaviour
     public void RemoveGameTable(long gtn)
     {
         turnList.Remove(gtn);
-        cardsList.Remove(gtn);
         for (int i = 0; i < tableList.Count; i++)
         {
             var table = tableList[i].GetComponent<TableManager>();
@@ -377,6 +307,13 @@ public class GamesManager : WebsocketListenBehaviour
                 return;
             }
         }
+    }
+
+    private IEnumerator RefreshAfterDeal()
+    {
+        SetTabs();
+        yield return new WaitForSeconds(cardSetDelay);
+        SetTabs();
     }
 
     public void SetTabs()
@@ -410,7 +347,7 @@ public class GamesManager : WebsocketListenBehaviour
                 }
                 long gtn = tableManager.GetRoomNumber();
                 Card[] dummyCards = tab.GetComponentsInChildren<Card>(true);
-                string[] cards = cardsList.ContainsKey(gtn) ? cardsList[gtn] : new string[0];
+                string[] cards = InfoManager.Instance.GetRoom(gtn)?.TabCards(Time.time, cardSetDelay) ?? Array.Empty<string>();
                 for (int j = 0; j < dummyCards.Length; j++)
                 {
                     bool cardActive = j < cards.Length && !string.IsNullOrEmpty(cards[j]);
@@ -588,7 +525,6 @@ public class GamesManager : WebsocketListenBehaviour
             }
         );
 
-        //cardsList.Clear();
         //tableList.Clear();
         //currentGame = 0;
         //if (LobbyTabsManager.Instance)

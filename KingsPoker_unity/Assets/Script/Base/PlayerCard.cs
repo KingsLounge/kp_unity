@@ -34,7 +34,7 @@ public class PlayerCard : MonoBehaviour
         }
         else
         {
-            for (int i = 0; i < cardArr.Length; i++)
+            for (int i = 0; i < cardArr.Length && i < cards.Count; i++)
             {
                 cards[i].gameObject.SetActive(true);
                 cards[i].SetCard(cardArr[i]);

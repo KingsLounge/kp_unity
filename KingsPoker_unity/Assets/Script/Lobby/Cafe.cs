@@ -977,10 +977,10 @@ public class Cafe : WebsocketListenBehaviour
         int idx = cafe.ValueOrDefault("idx", 0);
         JObject cafeMember = curEnterCafeInfo.ValueOrDefault("cafeMember", new JObject());
         var memberInfo = SetCafeMember(cafeMember);
-        gameList.SetGameList(curEnterCafeInfo["cafeGameList"] as JArray, idx);
         var tnmtData = curEnterCafeInfo["cafeTnmtList"] as JArray;
-        tnmtList.SetGameList(tnmtData, idx);
         InfoManager.Instance.SetTnmtList(tnmtData);
+        gameList.SetGameList(curEnterCafeInfo["cafeGameList"] as JArray, idx);
+        tnmtList.SetGameList(tnmtData, idx);
         CAFE_MEMBER_PERMIT permit = (CAFE_MEMBER_PERMIT)(int)memberInfo.permit;
         bool bPermit = permit == CAFE_MEMBER_PERMIT.manager || permit == CAFE_MEMBER_PERMIT.owner;
         if (bPermit)

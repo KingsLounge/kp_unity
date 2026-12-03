@@ -10,6 +10,9 @@ public class TnmtItem : MonoBehaviour
 {
     public PlayGameItemGuage gauge;
     public TournamentInfo tnmtInfo;
+    private int bindingVersion;
+
+    private void OnDisable() { bindingVersion++; }
 
     public Text txt_game_type;
     public Text txt_tn;
@@ -143,6 +146,8 @@ public class TnmtItem : MonoBehaviour
 
     public async void Set(TournamentInfo info, int cafeIdx = -1)
     {
+        var version = ++bindingVersion;
+        var tournamentNumber = info.tn;
         gauge.Set(info);
         tnmtInfo = info;
 
@@ -221,6 +226,8 @@ public class TnmtItem : MonoBehaviour
                 buyins.Add(LocalizeManager.GetLocalString(condition.Equals("and") ? "and" : "or"));
             }
             var ticketString = await KingshillInfo.GetTicketString(ticket_type);
+            if (!this || !gameObject.activeInHierarchy || version != bindingVersion
+                || tnmtInfo == null || tnmtInfo.tn != tournamentNumber) return;
             buyins.Add(
                 $"{ticketString}:{ticket_count}"
             );

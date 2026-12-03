@@ -61,13 +61,13 @@ public static class KingshillInfo
         {
             ticketString += t_type.ToString();
         }
-        return ticketData.ValueOrDefault(ticketString, "ticket");
+        return ticketData == null ? "ticket" : ticketData.ValueOrDefault(ticketString, "ticket");
     }
 
     public static async UniTask<string> GetTicketString(string ticket)
     {
         await GetTicketData();
-        return ticketData.ValueOrDefault(ticket, "ticket");
+        return ticketData == null ? "ticket" : ticketData.ValueOrDefault(ticket, "ticket");
     }
 
     public static int GetTicketGbn(string ticket)
@@ -94,6 +94,7 @@ public static class KingshillInfo
         string url = $"{Constant.GameConfig.KingshillUrl}/api/getAgentList";
         using (UnityWebRequest www = UnityWebRequest.Post(url, form))
         {
+            www.timeout = 10;
             await www.SendWebRequest();
             if (www.result == UnityWebRequest.Result.ConnectionError || www.result == UnityWebRequest.Result.ProtocolError)
             {

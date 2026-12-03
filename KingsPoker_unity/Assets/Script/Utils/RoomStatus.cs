@@ -10,6 +10,7 @@ public class RoomStatus
     public long gtn = 0;
     public GAME_TYPE game_type = GAME_TYPE.nlh; // pkr1 holdem
     public CHIP_TYPE chip_type = CHIP_TYPE.nothing;
+    public bool hasCompleteCardSnapshot;
     public int flow;
     public string ttl = "";
     public bool pw = false;
@@ -49,6 +50,65 @@ public class RoomStatus
     public int personnel = 9;
 
     public long gn;
+    private string[] ownCards;
+    private bool ownerFolded;
+    private bool handEnded;
+    public string[] VisibleOwnCards => ownerFolded || handEnded ? null : ownCards;
+
+    private float? ownDealTime;
+    public string[] TabCards(float now, float delay)
+    {
+        return ownDealTime.HasValue && now - ownDealTime.Value < delay ? null : VisibleOwnCards;
+    }
+
+    public void EnterHand(long hand)
+    {
+        if (hand <= gn) return;
+        gn = hand;
+        ownDealTime = null;
+        ownCards = null;
+        ownerFolded = false;
+        handEnded = false;
+    }
+
+    public void EndHand()
+    {
+        ownCards = null;
+        handEnded = true;
+    }
+
+    public void FoldOwner() => ownerFolded = true;
+
+    public void ConfirmOwnCards(string[] values, float? dealTime = null)
+    {
+        if (gn <= 0 || handEnded || ownerFolded || ownCards != null || values == null
+            || (values.Length != 2 && values.Length != 4)) return;
+        foreach (var value in values)
+            if (string.IsNullOrWhiteSpace(value) || value == "**") return;
+        ownDealTime = dealTime;
+        ownCards = (string[])values.Clone();
+    }
+
+    public void ApplyOwnSnapshot(JObject reply, string owner)
+    {
+        var hand = reply.ValueOrDefault<long>("gn", 0);
+        if (hand <= 0 || hand < gn) return;
+        EnterHand(hand);
+        if (reply.ValueOrDefault("room_command", ROOM_COMMAND.none) == ROOM_COMMAND.end)
+        {
+            EndHand();
+            return;
+        }
+        if (!(reply["players"] is JArray players)) return;
+        foreach (var token in players)
+        {
+            if (!(token is JObject row) || row.ValueOrDefault("gid", "") != owner) continue;
+            if (row.ValueOrDefault("last_bettype", POKER_BETTYPE.none) == POKER_BETTYPE.die)
+                FoldOwner();
+            ConfirmOwnCards(row.ValueOrDefault("cards", "").Split(','));
+            break;
+        }
+    }
     public long cafeIdx;
     public int room_command;
     public int holdem_command;

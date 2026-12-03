@@ -18,6 +18,7 @@ public class Card : MonoBehaviour
     [SerializeField]
     private Image img;
     private bool isBack = false;
+    public bool IsBack => isBack;
     public Animator animator;
     private string curCard = "**";
 

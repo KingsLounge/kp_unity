@@ -20,6 +20,217 @@ public class CustomUIOpenerLobby : CustomUIOpener
     public PlayGameInfo selectedGame = null;
     public bool selectedGameIsPlayTabItem;
     public TournamentInfo selectedTnmt = null;
+    private int tournamentViewVersion;
+    private int tournamentRecoveryAttempts;
+    private const int MaxTournamentRecoveryAttempts = 2;
+    private int tournamentRecoveryFailureVersion = -1;
+
+    private InfoManager tournamentMessageSource;
+    private WebSocketClient tournamentSocket;
+    private bool tournamentConnectionReady;
+    private bool tournamentNeedsReconnectRefresh;
+    private int tournamentRefreshPendingVersion = -1;
+    private int tournamentRenderingVersion = -1;
+    private int tournamentAuthPendingVersion = -1;
+    private int tournamentRankPendingVersion = -1;
+
+    private void AttachTournamentUpdates()
+    {
+        if (tournamentMessageSource != null) return;
+        tournamentMessageSource = InfoManager.Instance;
+        tournamentMessageSource.OnMessage += OnTournamentViewMessage;
+        tournamentSocket = WebSocketManager.defaultCli;
+        tournamentConnectionReady = tournamentSocket != null && tournamentSocket.isOpened;
+        tournamentNeedsReconnectRefresh = !tournamentConnectionReady;
+        if (tournamentSocket != null) tournamentSocket.OnClose += OnTournamentConnectionClosed;
+    }
+
+    private void DetachTournamentUpdates()
+    {
+        if (tournamentMessageSource != null) tournamentMessageSource.OnMessage -= OnTournamentViewMessage;
+        if (tournamentSocket != null) tournamentSocket.OnClose -= OnTournamentConnectionClosed;
+        tournamentMessageSource = null;
+        tournamentSocket = null;
+        tournamentRefreshPendingVersion = -1;
+        tournamentNeedsReconnectRefresh = false;
+    }
+
+    private void OnDisable() { tournamentViewVersion++; DetachTournamentUpdates(); }
+    private void OnDestroy() { DetachTournamentUpdates(); }
+
+    private void OnTournamentConnectionClosed(string reason)
+    {
+        tournamentConnectionReady = false;
+        tournamentNeedsReconnectRefresh = true;
+    }
+
+    private bool TournamentConnectionAvailable => tournamentSocket != null
+        && tournamentSocket.isOpened && tournamentConnectionReady;
+
+    private void OnTournamentViewMessage(string message)
+    {
+        if (selectedTnmt == null || !IsTournamentViewCurrent(tournamentViewVersion, selectedTnmt.tn)) return;
+        var packet = JObject.Parse(message);
+        var protocol = (PCProtocol)packet.ValueOrDefault("p", -1);
+        var reply = packet["c"] as JObject;
+        if (protocol == PCProtocol.PC_CONSOLE_USERINFO && reply.ValueOrDefault("ecode", 0) == 0)
+        {
+            tournamentConnectionReady = true;
+            if (tournamentNeedsReconnectRefresh)
+            {
+                tournamentNeedsReconnectRefresh = false;
+                tournamentRecoveryAttempts = 0;
+                RecoverTournamentView(tournamentViewVersion, selectedTnmt.tn, "reconnected");
+            }
+            return;
+        }
+        if ((protocol != PCProtocol.PC_TNMT_UPDATE && protocol != PCProtocol.PC_TNMT_UPDATE_APPLY_COUNT)
+            || reply.ValueOrDefault("tn", -1) != selectedTnmt.tn) return;
+        var version = tournamentViewVersion;
+        if (tournamentRefreshPendingVersion == version) return;
+        tournamentRefreshPendingVersion = version;
+        StartCoroutine(RefreshTournamentViewValues(version, selectedTnmt.tn));
+    }
+
+    private IEnumerator RefreshTournamentViewValues(int version, int tn)
+    {
+        var refreshAt = Time.realtimeSinceStartup + 0.5f;
+        while (IsTournamentViewCurrent(version, tn)
+            && (Time.realtimeSinceStartup < refreshAt || tournamentRenderingVersion == version))
+            yield return null;
+        if (tournamentRefreshPendingVersion == version) tournamentRefreshPendingVersion = -1;
+        if (!IsTournamentViewCurrent(version, tn)) yield break;
+        try
+        {
+            var snapshot = (JObject)selectedTnmt.info.DeepClone();
+            var live = snapshot["live"] as JObject;
+            if (live == null) throw new System.InvalidOperationException("Missing live update");
+            snapshot.Merge(live, new JsonMergeSettings { MergeArrayHandling = MergeArrayHandling.Replace });
+            // Update values in place; the popup and its scroll position are retained.
+            foreach (var key in new[] { "countAllUser", "countEntry", "apply_count", "blind_level", "t_reward_all_chip", "accrue_buyin", "t_title", "state" })
+            {
+                if (snapshot[key] == null) continue;
+                foreach (var field in root.GetChildUIsWithKey(key)) field.SetValue(snapshot[key].ToString());
+            }
+            root.GetChildUIWithKey("mtt_ob_table_1")?.SetValue(live["tables"] as JArray ?? new JArray());
+            SetBlindUpTable(snapshot);
+            RewardTableSet(snapshot, snapshot.CastOrEmpty<JObject>("t_ticket").ValueOrDefault("ticket_type", 0));
+            // Admission eligibility is also affected by counts and state. Fail closed until confirmed.
+            ResetTnmtAuthButtons();
+            StartCoroutine(TournamentApplyButtonToggle(version, tn));
+            StartCoroutine(CurrentRankSetting(version, tn));
+        }
+        catch (System.Exception ex)
+        {
+            Debug.LogException(new System.Exception($"Tournament live refresh failed tn={tn}", ex));
+            RecoverTournamentView(version, tn, "live_update");
+        }
+    }
+
+    private void RecoverTournamentView(int version, int tn, string stage)
+    {
+        if (!IsTournamentViewCurrent(version, tn)) return;
+        if (!TournamentConnectionAvailable)
+        {
+            tournamentNeedsReconnectRefresh = true;
+            return;
+        }
+        if (tournamentRecoveryAttempts >= MaxTournamentRecoveryAttempts)
+        {
+            if (tournamentRecoveryFailureVersion == version) return;
+            tournamentRecoveryFailureVersion = version;
+            NormalMessage.instance.OnOneButtonMessagePopUp("table_fail");
+            return;
+        }
+        tournamentRecoveryAttempts++;
+        // Invalidate sibling requests immediately: one failure starts one recovery only.
+        var recoveryVersion = ++tournamentViewVersion;
+        Debug.LogWarning($"Tournament view recovery tn={tn} stage={stage} attempt={tournamentRecoveryAttempts}");
+        StartCoroutine(RecoverTournamentViewRoutine(recoveryVersion, tn));
+    }
+
+    private IEnumerator RecoverTournamentViewRoutine(int version, int tn)
+    {
+        // Back off briefly; do not retry each frame while the server is unavailable.
+        var retryAt = Time.realtimeSinceStartup + 1f;
+        while (IsTournamentViewCurrent(version, tn) && (!TournamentConnectionAvailable || Time.realtimeSinceStartup < retryAt))
+            yield return null;
+        if (!IsTournamentViewCurrent(version, tn)) yield break;
+        var wait = new WaitForPCProtocol((protocol, reply) =>
+            protocol == PCProtocol.PC_TNMT_INFO && reply.ValueOrDefault("tn", -1) == tn);
+        var request = new Packet(CPProtocol.CP_TNMT_INFO);
+        request.Add("tn", tn);
+        var sent = false;
+        try { WebSocketManager.defaultCli.Send(request); sent = true; }
+        catch (System.Exception ex)
+        {
+            wait.Dispose();
+            Debug.LogException(new System.Exception($"Tournament recovery send failed tn={tn}", ex));
+            RecoverTournamentView(version, tn, "send");
+        }
+        if (!sent || !IsTournamentViewCurrent(version, tn)) yield break;
+        yield return AwaitTournamentReply(wait, version, tn, false);
+        if (!IsTournamentViewCurrent(version, tn)) yield break;
+        if (wait.Result == null)
+        {
+            RecoverTournamentView(version, tn, "info_timeout");
+            yield break;
+        }
+        try
+        {
+            selectedTnmt = InfoManager.Instance.ApplyTournamentInfoReply(wait.Result.c, tn);
+            // Rebuild pooled controls as well as data. Do not reset the recovery budget.
+            base.ShowUI(GetCurrentScene());
+        }
+        catch (System.Exception ex)
+        {
+            Debug.LogException(new System.Exception($"Tournament recovery apply failed tn={tn}", ex));
+            RecoverTournamentView(version, tn, "info_apply");
+        }
+    }
+
+    public override void CloseUI()
+    {
+        tournamentViewVersion++;
+        DetachTournamentUpdates();
+        base.CloseUI();
+    }
+
+    private bool IsTournamentViewCurrent(int version, int tn)
+    {
+        return this && root && root.gameObject.activeInHierarchy
+            && tournamentViewVersion == version && selectedTnmt != null
+            && selectedTnmt.tn == tn;
+    }
+
+    private void ClearTournamentLists()
+    {
+        root.GetChildUIWithKey("mtt_reward_1")?.SetValue(new JArray());
+        root.GetChildUIWithKey("mtt_list_1")?.SetValue(new JObject { ["list"] = new JArray() });
+        root.GetChildUIWithKey("mtt_ob_table_1")?.SetValue(new JArray());
+    }
+
+    private IEnumerator AwaitTournamentReply(WaitForPCProtocol wait, int version, int tn, bool recoverOnTimeout = true)
+    {
+        var remaining = 10f;
+        var previous = Time.realtimeSinceStartup;
+        try
+        {
+            while (wait.keepWaiting && IsTournamentViewCurrent(version, tn) && remaining > 0f)
+            {
+                var now = Time.realtimeSinceStartup;
+                if (TournamentConnectionAvailable) remaining -= now - previous;
+                previous = now;
+                yield return null;
+            }
+            if (wait.Result == null && IsTournamentViewCurrent(version, tn))
+            {
+                Debug.LogException(new System.TimeoutException($"Tournament view response timeout tn={tn}"));
+                if (recoverOnTimeout) RecoverTournamentView(version, tn, "response_timeout");
+            }
+        }
+        finally { wait.Dispose(); }
+    }
     public JObject tnmtResult;
 
     public bool selectedTnmtIsPlayTabItem;
@@ -201,6 +412,8 @@ public class CustomUIOpenerLobby : CustomUIOpener
 
     public void SetTn(int tn)
     {
+        tournamentRecoveryAttempts = 0;
+        tournamentViewVersion++;
         selectedTnmt = InfoManager.Instance.GetTournamentInfo(tn);
     }
 
@@ -1278,6 +1491,9 @@ public class CustomUIOpenerLobby : CustomUIOpener
 
     public override void ShowUI(string scene)
     {
+        tournamentRecoveryAttempts = 0;
+        tournamentViewVersion++;
+        DetachTournamentUpdates();
         if (backButton)
         {
             //씬 로드할때마다 백버튼 기능 초기화
@@ -1789,8 +2005,18 @@ public class CustomUIOpenerLobby : CustomUIOpener
     {
         if (selectedTnmt == null)
             return;
+        var version = ++tournamentViewVersion;
+        var tn = selectedTnmt.tn;
+        AttachTournamentUpdates();
+        tournamentRenderingVersion = version;
+        try
+        {
+        ClearTournamentLists();
+        ResetTnmtAuthButtons();
+        if (selectedTnmt.info == null || selectedTnmt.info.ValueOrDefault("tn", -1) != tn)
+            throw new System.InvalidOperationException("Missing or mismatched tournament data");
         bool edit_mode = evt.ValueOrDefault("edit_mode", true);
-        JObject o = selectedTnmt.info;
+        JObject o = (JObject)selectedTnmt.info.DeepClone();
         int ticket_type = 0;
         {
             var t_ticket = o.CastOrEmpty<JObject>("t_ticket");
@@ -1806,6 +2032,7 @@ public class CustomUIOpenerLobby : CustomUIOpener
             if (ticket_active)
             {
                 var ticket_string = await KingshillInfo.GetTicketString(ticket_type);
+                if (!IsTournamentViewCurrent(version, tn)) return;
                 ticket_type_ui.SetValue(LocalizeManager.GetLocalString(ticket_string));
                 ticket_count_ui.SetValue(t_ticket.ValueOrDefault("ticket_count", 0));
             }
@@ -1840,8 +2067,12 @@ public class CustomUIOpenerLobby : CustomUIOpener
         }
 
         JsonMergeSettings jsonMergeSettings = new JsonMergeSettings();
-        jsonMergeSettings.MergeArrayHandling = MergeArrayHandling.Merge;
-        o.Merge(o["live"], jsonMergeSettings);
+        jsonMergeSettings.MergeArrayHandling = MergeArrayHandling.Replace;
+        var live = o["live"] as JObject;
+        if (live == null) throw new System.InvalidOperationException("Missing tournament live data");
+        o.Merge(live, jsonMergeSettings);
+        if (o.ValueOrDefault("tn", -1) != tn)
+            throw new System.InvalidOperationException("Mismatched tournament live data");
 
         //JObject obj = new JObject();
         //obj.Add("t_minmax_player", $"{o.ValueOrDefault<long>("t_min_player", 0)}/{o.ValueOrDefault<long>("t_max_player", 0)}");
@@ -1965,15 +2196,29 @@ public class CustomUIOpenerLobby : CustomUIOpener
         root.GetChildUIWithKey("tnmt_btn_space")?.gameObject.SetActive(false);
         root.GetChildUIWithKey("tnmt_cancel")?.gameObject.SetActive(false);
 
-        root.GetChildUIWithKey("mtt_ob_table_1").SetValue(o["live"]["tables"]);
+        root.GetChildUIWithKey("mtt_ob_table_1")?.SetValue(live["tables"] as JArray ?? new JArray());
         root.GetChildUIWithKey("t_minmax_player")
-            .SetValue(
+            ?.SetValue(
                 $"{o.ValueOrDefault<long>("t_min_player", 0)}/{o.ValueOrDefault<long>("t_max_player", 0)}"
             );
 
-        RewardTableSet(ticket_type);
-        StartCoroutine(TournamentApplyButtonToggle());
-        StartCoroutine(CurrentRankSetting());
+        if (!IsTournamentViewCurrent(version, tn)) return;
+        RewardTableSet(o, ticket_type);
+        StartCoroutine(TournamentApplyButtonToggle(version, tn));
+        StartCoroutine(CurrentRankSetting(version, tn));
+        }
+        catch (System.Exception ex)
+        {
+            if (!IsTournamentViewCurrent(version, tn)) return;
+            ClearTournamentLists();
+            ResetTnmtAuthButtons();
+            Debug.LogException(new System.Exception($"Tournament view update failed tn={tn}", ex));
+            RecoverTournamentView(version, tn, "render");
+        }
+        finally
+        {
+            if (tournamentRenderingVersion == version) tournamentRenderingVersion = -1;
+        }
     }
 
     private void SetBlindUpTable(JObject o)
@@ -2010,13 +2255,32 @@ public class CustomUIOpenerLobby : CustomUIOpener
         module?.SetValue(blindTable);
     }
 
-    private IEnumerator TournamentApplyButtonToggle()
+    private IEnumerator TournamentApplyButtonToggle(int version, int tn)
+    {
+        if (tournamentAuthPendingVersion == version) yield break;
+        tournamentAuthPendingVersion = version;
+        try
+        {
+            while (IsTournamentViewCurrent(version, tn) && !TournamentConnectionAvailable) yield return null;
+            if (!IsTournamentViewCurrent(version, tn)) yield break;
+            yield return TournamentApplyButtonToggleCore(version, tn);
+        }
+        finally { if (tournamentAuthPendingVersion == version) tournamentAuthPendingVersion = -1; }
+    }
+
+    private IEnumerator TournamentApplyButtonToggleCore(int version, int tn)
     {
         Packet p = new Packet(CPProtocol.CP_TNMT_MY);
-        WebSocketManager.defaultCli.Send(p);
         WaitForPCProtocol wait = new WaitForPCProtocol(PCProtocol.PC_TNMT_MY);
-        yield return wait;
+        WebSocketManager.defaultCli.Send(p);
+        yield return AwaitTournamentReply(wait, version, tn);
+        if (!IsTournamentViewCurrent(version, tn) || wait.Result == null) yield break;
         JArray tnmts = wait.Result.c["tournament"] as JArray;
+        if (wait.Result.c.ValueOrDefault("ecode", 0) != 0 || tnmts == null)
+        {
+            RecoverTournamentView(version, tn, "my_tournaments");
+            yield break;
+        }
         bool applied = false;
         for (int i = 0; i < tnmts.Count; i++)
         {
@@ -2062,9 +2326,13 @@ public class CustomUIOpenerLobby : CustomUIOpener
 
             if (needRefetch && cafeidx > 0)
             {
+                var cafeWait = new WaitForPCProtocol((protocol, reply) =>
+                    protocol == PCProtocol.PC_CAFE_INFO
+                    && (reply.ValueOrDefault("cafeIdx", 0) == cafeidx
+                        || (reply["cafe"] as JObject)?.ValueOrDefault("idx", 0) == cafeidx));
                 Cafe.instance.GetCafeInfo(cafeidx);
-                var cafeWait = new WaitForPCProtocol(PCProtocol.PC_CAFE_INFO);
-                yield return cafeWait;
+                yield return AwaitTournamentReply(cafeWait, version, tn);
+                if (!IsTournamentViewCurrent(version, tn) || cafeWait.Result == null) yield break;
                 cafe = Cafe.instance.GetCafeData(cafeidx);
             }
 
@@ -2072,6 +2340,7 @@ public class CustomUIOpenerLobby : CustomUIOpener
             if (cafe == null || cafe.cafeMembers == null || cafe.cafeMembers.Count == 0)
             {
                 ResetTnmtAuthButtons();
+                RecoverTournamentView(version, tn, "cafe_permissions");
                 yield break;
             }
 
@@ -2105,9 +2374,8 @@ public class CustomUIOpenerLobby : CustomUIOpener
         root.GetChildUIWithKey("tnmt_cancel")?.gameObject.SetActive(false);
     }
 
-    private void RewardTableSet(int ticket_type = 0)
+    private void RewardTableSet(JObject info, int ticket_type = 0)
     {
-        var info = selectedTnmt.info;
         var t_rewards = info.CastOrEmpty<JObject>("t_rewards");
 
         var t_reward_all_chip = info.ValueOrDefault<long>("t_reward_all_chip", 0);
@@ -2117,26 +2385,48 @@ public class CustomUIOpenerLobby : CustomUIOpener
         var totalPrize = t_reward_all_chip > accrue_buyin ? t_reward_all_chip : accrue_buyin;
         var module = root.GetChildUIWithKey("mtt_reward_1") as CustomUIRewardModule;
         var countEntry = info.ValueOrDefault("countEntry", 0);
-        module.SetValue(t_rewards, countAllUser, countEntry, totalPrize, ticket_type);
+        module?.SetValue(t_rewards, countAllUser, countEntry, totalPrize, ticket_type);
         //module.SetValue(reward_rank_table - 1, countAllUser, totalPrize, ticket_type);
     }
 
-    private IEnumerator CurrentRankSetting()
+    private IEnumerator CurrentRankSetting(int version, int tn)
     {
-        Packet p = new Packet(CPProtocol.CP_TNMT_RANKING);
-        p.Add("tn", selectedTnmt.info["tn"]);
-        WebSocketManager.defaultCli.Send(p);
-        WaitForPCProtocol wait = new WaitForPCProtocol(PCProtocol.PC_TNMT_RANKING);
-        yield return wait;
-        var my = wait.Result.c.CastOrEmpty<JObject>("my");
-        //if(my != null)
-        //{
-        //    root.GetChildUIWithKey("rank")?.SetValue(my.ValueOrDefault("rank", "-"));
-        //}
-        var c = wait.Result.c;
-        c.Add("cafeIdx", selectedTnmt.info.ValueOrDefault("cafeIdx", 0));
+        if (tournamentRankPendingVersion == version) yield break;
+        tournamentRankPendingVersion = version;
+        try
         {
+            while (IsTournamentViewCurrent(version, tn) && !TournamentConnectionAvailable) yield return null;
+            if (!IsTournamentViewCurrent(version, tn)) yield break;
+            yield return CurrentRankSettingCore(version, tn);
+        }
+        finally { if (tournamentRankPendingVersion == version) tournamentRankPendingVersion = -1; }
+    }
+
+    private IEnumerator CurrentRankSettingCore(int version, int tn)
+    {
+        var cafeIdx = selectedTnmt.info.ValueOrDefault("cafeIdx", 0);
+        var p = new Packet(CPProtocol.CP_TNMT_RANKING);
+        p.Add("tn", tn);
+        var wait = new WaitForPCProtocol((protocol, reply) =>
+            protocol == PCProtocol.PC_TNMT_RANKING && reply.ValueOrDefault("tn", -1) == tn);
+        WebSocketManager.defaultCli.Send(p);
+        yield return AwaitTournamentReply(wait, version, tn);
+        if (!IsTournamentViewCurrent(version, tn) || wait.Result == null) yield break;
+        var c = (JObject)wait.Result.c.DeepClone();
+        if (c.ValueOrDefault("ecode", 0) != 0 || !(c["list"] is JArray))
+        {
+            RecoverTournamentView(version, tn, "rank_response");
+            yield break;
+        }
+        try
+        {
+            c["cafeIdx"] = cafeIdx;
             root.GetChildUIWithKey("mtt_list_1")?.SetValue(c);
+        }
+        catch (System.Exception ex)
+        {
+            Debug.LogException(new System.Exception($"Tournament rank render failed tn={tn}", ex));
+            RecoverTournamentView(version, tn, "rank_render");
         }
     }
 

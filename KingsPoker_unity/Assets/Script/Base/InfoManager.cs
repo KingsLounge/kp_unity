@@ -320,10 +320,42 @@ public class InfoManager
         Packet packet = new Packet((int)json["p"]);
         packet.c = json["c"] as JObject;
 
+        // A delayed snapshot must not reset a table to the previous hand.
+        if ((PCProtocol)packet.p == PCProtocol.PC_HOLDEM_STATUS)
+        {
+            var room = GetRoom(packet.c.ValueOrDefault<long>("gtn", 0));
+            var hand = packet.c.ValueOrDefault<long>("gn", 0);
+            if (room != null && hand > 0)
+            {
+                if (room.gn > hand) return;
+                // Receiving our cards proves this hand already reached the deal.
+                var command = packet.c.ValueOrDefault("room_command", ROOM_COMMAND.none);
+                if (room.gn == hand && room.VisibleOwnCards != null && command >= ROOM_COMMAND.start
+                    && command <= ROOM_COMMAND.playing && packet.c.ContainsKey("flow")
+                    && packet.c.ValueOrDefault("flow", POKER_FLOW.none) < POKER_FLOW.draw_cards) return;
+            }
+        }
+
         //if(MissingUserList(packet))
         {
-            ReceivePacket(packet);
-            OnMessage?.Invoke(msg);
+            try { ReceivePacket(packet); }
+            catch (System.Exception ex)
+            {
+                Debug.LogException(new System.Exception($"Packet state update failed p={packet.p}", ex));
+            }
+            // A failed UI subscriber must not prevent other screens receiving this packet.
+            var handlers = OnMessage;
+            if (handlers != null)
+            {
+                foreach (MessageDelegate handler in handlers.GetInvocationList())
+                {
+                    try { handler(msg); }
+                    catch (System.Exception ex)
+                    {
+                        Debug.LogException(new System.Exception($"Packet subscriber failed p={packet.p} handler={handler.Method.Name}", ex));
+                    }
+                }
+            }
         }
     }
 
@@ -454,7 +486,18 @@ public class InfoManager
                     //roomLeaveEvent.Invoke(c);
                 }
                 break;
+            case PCProtocol.PC_HOLDEM_USER_MONEY:
+                if (c.ValueOrDefault("bettype", POKER_BETTYPE.none) == POKER_BETTYPE.die)
+                {
+                    var room = GetRoom(c.ValueOrDefault<long>("gtn", 0));
+                    var seat = c.ValueOrDefault("seat", -1);
+                    if (seat >= 0 && room?.userList?.Find(user => user.seat == seat)?.gid == MyStatus.gid)
+                        room.FoldOwner();
+                }
+                break;
             case PCProtocol.PC_ROOM_LEAVE:
+                if (c.ValueOrDefault("gid", "") == MyStatus.gid)
+                    GetRoom(c.ValueOrDefault<long>("gtn", 0))?.EndHand();
                 RoomLeave(c, false);
                 break;
             case PCProtocol.PC_ROOM_DELETE:
@@ -513,12 +556,17 @@ public class InfoManager
             case PCProtocol.PC_TNMT_UPDATE_APPLY_COUNT:
                 UpdateTnmtApllyCount(c);
                 break;
-            //case PCProtocol.PC_ROOM_COMMAND:
-            //    //RoomCommand(c);
-            //break;
-            //case PCProtocol.PC_HOLDEM_COMMAND:
-            //    RoomCommand(c);
-            //break;
+            case PCProtocol.PC_ROOM_COMMAND:
+                {
+                    var room = GetRoom(c.ValueOrDefault<long>("gtn", 0));
+                    var hand = c.ValueOrDefault<long>("gn", 0);
+                    if (room != null && hand >= room.gn)
+                    {
+                        room.EnterHand(hand);
+                        if (c.ValueOrDefault("command", ROOM_COMMAND.none) == ROOM_COMMAND.end) room.EndHand();
+                    }
+                }
+                break;
             case PCProtocol.PC_USER_NOTIFICATION:
                 int code = c["code"].ToObject<int>();
                 if (code == 100)
@@ -593,7 +641,8 @@ public class InfoManager
         }
         if (kind == 0)
         {
-            var user = rs.userList.Find(user => user.gid == gid);
+            if (gid == MyStatus.gid) rs.ConfirmOwnCards(cardArr, Time.time);
+            var user = rs.userList?.Find(user => user.gid == gid);
             if (user != null)
             {
                 user.cards = cards;
@@ -611,11 +660,7 @@ public class InfoManager
             return; // data가 없는경우는 토너먼트에 참여하지 않은경우임
         JArray list = c[key] as JArray;
 
-        for (int i = 0; i < list.Count; i++)
-        {
-            var data = list[i];
-            SetTournamentInfo(data as JObject);
-        }
+        SetTnmtList(list);
     }
 
     private void UpdateTnmtApllyCount(JObject c)
@@ -634,11 +679,28 @@ public class InfoManager
         tnmtUpdateEvent?.Invoke();
     }
 
+    /// Apply a targeted refresh only after validating its identity and required live data.
+    public TournamentInfo ApplyTournamentInfoReply(JObject reply, int requestedTn)
+    {
+        var data = reply?["tournament"] as JObject;
+        if (reply == null || reply.ValueOrDefault("ecode", -1) != 0
+            || reply.ValueOrDefault("tn", -1) != requestedTn
+            || data == null || data.ValueOrDefault("tn", -1) != requestedTn
+            || !(data["live"] is JObject))
+            throw new System.ArgumentException($"Invalid tournament refresh reply tn={requestedTn}");
+        SetTournamentInfo(data);
+        return GetTournamentInfo(requestedTn);
+    }
+
     private void SetTournamentInfo(JObject data)
     {
+        if (data == null || data.ValueOrDefault("tn", 0) <= 0)
+            throw new System.ArgumentException("Missing tournament number");
         var tn = (int)data["tn"];
+        // Parse a separate object first: malformed fields must not partly overwrite the cache.
+        var parsed = new TournamentInfo((JObject)data.DeepClone());
         var info = GetTournamentInfo(tn);
-        info.SetTournamentInfo(data);
+        info.SetTournamentInfo(parsed.info);
     }
 
     public TournamentInfo GetTournamentInfo(int tn)
@@ -734,15 +796,16 @@ public class InfoManager
     {
         int gtn = (int)c["gtn"];
         RoomStatus status = GetRoom(gtn);
+        if (status == null) return;
+        status.hasCompleteCardSnapshot = false;
+        status.ApplyOwnSnapshot(c, MyStatus.gid);
         if (status.userList == null)
         {
             RoomReenter(gtn);
             Debug.LogError("아직 유저 리스트 셋팅 안됨");
             return;
         }
-        if (status == null)
-            return;
-        status.gn = (long)c["gn"];
+
         status.room_command = (int)c["room_command"];
         status.flow = c.ValueOrDefault("flow", 0);
         status.boss_seat = (int)c["boss_seat"];
@@ -754,6 +817,7 @@ public class InfoManager
         status.money_call = (long)c["money_call"];
         status.money_minimum_raise = c.ValueOrDefault<long>("money_minimum_raise", 0);
         status.playerList = c["players"] as JArray;
+        status.hasCompleteCardSnapshot = status.playerList != null && status.commcards != null;
 
         //if(status.playerList== null)
         //{
@@ -891,9 +955,15 @@ public class InfoManager
 
     public void SetTnmtList(JArray arr)
     {
+        if (arr == null) return;
         for (int i = 0; i < arr.Count; i++)
         {
-            SetTournamentInfo(arr[i] as JObject);
+            var data = arr[i] as JObject;
+            try { SetTournamentInfo(data); }
+            catch (System.Exception ex)
+            {
+                Debug.LogException(new System.Exception($"Tournament cache update failed tn={data?.ValueOrDefault("tn", -1)}", ex));
+            }
         }
     }
 

@@ -13,6 +13,7 @@ public class CardManager : WebsocketListenBehaviour
     [HideInInspector]
     public GAME_TYPE gameType;
     protected CardAnimationManager cardDrawer;
+    protected int drawGeneration;
 
     [SerializeField]
     protected float firstCardDrawIntaval = 0.1f;
@@ -104,7 +105,7 @@ public class CardManager : WebsocketListenBehaviour
         }
     }
 
-    protected virtual void GameEnd() { }
+    protected virtual void GameEnd() { drawGeneration++; }
 
     protected bool RoomNumberCheck(JObject data, long gtn)
     {
@@ -119,9 +120,24 @@ public class CardManager : WebsocketListenBehaviour
         DrawCard(cardDeck, playerCard, cardData, delay);
     }
 
-    public virtual void DrawCard(RectTransform from, Card playerCard, string cardData, float delay)
+    public void DrawCard(Card playerCard, string cardData, float delay, System.Func<bool> canApply)
     {
+        DrawCard(cardDeck, playerCard, cardData, delay, canApply);
+    }
+
+    public virtual void DrawCard(RectTransform from, Card playerCard, string cardData, float delay, System.Func<bool> canApply = null)
+    {
+        var generation = drawGeneration;
+        var owner = playerCard.GetComponentInParent<Player>();
+        var ownerGid = owner ? owner.gid : null;
         var obj = cardPool.GetObject();
+        var returned = false;
+        System.Action release = () =>
+        {
+            if (returned) return;
+            returned = true;
+            cardPool.ReturnObject(obj);
+        };
         var targetRect = playerCard.transform.parent.GetComponent<RectTransform>();
         obj.transform.SetParent(targetRect.parent);
         obj.transform.SetAsLastSibling();
@@ -140,10 +156,16 @@ public class CardManager : WebsocketListenBehaviour
             cardDrawDuration,
             () =>
             {
-                playerCard.SetCard(cardData, true);
-                playerCard.gameObject.SetActive(true);
-                cardPool.ReturnObject(obj);
-            }
+                try
+                {
+                    if (generation != drawGeneration || !playerCard || (canApply != null && !canApply())
+                        || (ownerGid != null && (!owner || owner.gid != ownerGid))) return;
+                    playerCard.SetCard(cardData, true);
+                    playerCard.gameObject.SetActive(true);
+                }
+                finally { release(); }
+            },
+            cancelAction: () => release()
         );
     }
 }

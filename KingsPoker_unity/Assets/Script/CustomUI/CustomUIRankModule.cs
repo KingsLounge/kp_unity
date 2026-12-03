@@ -9,6 +9,13 @@ public class CustomUIRankModule : CustomUI
     private JArray rankData = new JArray();
     private List<RankListItem> templates = new List<RankListItem>();
 
+    public override void SetUI(JObject data)
+    {
+        base.SetUI(data);
+        itemController.dataArray = new JArray();
+        itemController.Refresh();
+    }
+
     private void Awake()
     {
         itemController.updateItemCallback = (go, data) =>

@@ -13,6 +13,13 @@ public class CustomUIRewardModule : CustomUI
     public int userCount;
     public int tableNum;
 
+    public override void SetUI(JObject data)
+    {
+        base.SetUI(data);
+        itemController.dataArray = new JArray();
+        itemController.Refresh();
+    }
+
     private void Awake()
     {
         itemController.updateItemCallback = (go, data) =>
